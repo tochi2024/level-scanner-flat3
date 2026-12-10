@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Level Scanner</title>
+<style>
+:root{color-scheme:dark;--bg:#0e1116;--card:#171b22;--line:#262c36;--tx:#e6e9ee;--mut:#8b94a3;--ok:#3fb68b;--bad:#e5534b;--warn:#d9a441}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.4 system-ui,sans-serif;padding:env(safe-area-inset-top) 12px env(safe-area-inset-bottom)}
+h1{font-size:18px;margin:14px 0 4px}.sub{color:var(--mut);font-size:12px;margin-bottom:10px}
+.set{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:10px}
+label{font-size:11px;color:var(--mut);display:block}input,select{width:100%;background:var(--card);color:var(--tx);border:1px solid var(--line);border-radius:8px;padding:8px;font-size:14px}
+input[type=checkbox]{width:auto}
+button{background:var(--ok);color:#06140e;border:0;border-radius:8px;padding:9px 14px;font-weight:600}
+details{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 10px;margin-bottom:10px;font-size:13px}
+summary{color:var(--mut)}details .set{margin:8px 0 0}.row{display:flex;gap:14px;margin:8px 0;color:var(--tx)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin:10px 0}
+.top{display:flex;justify-content:space-between;align-items:center}.sym{font-weight:700;font-size:16px}
+.tag{font-size:11px;padding:2px 8px;border-radius:99px;border:1px solid var(--line)}
+.SET,.LIVE{color:var(--ok);border-color:var(--ok)}.WATCH{color:var(--warn)}.SKIP,.LATE,.INVALID,.STOPPED,.EXPIRED{color:var(--bad)}.DONE{color:var(--mut)}
+.g{display:grid;grid-template-columns:1fr 1fr;gap:4px 12px;font-size:13px;margin-top:8px}.g span{color:var(--mut)}
+.note{font-size:13px;margin-top:8px;color:var(--tx)}.flag{font-size:12px;color:var(--bad);margin-top:4px}
+.chk{font-size:12px;margin-top:8px}.chk div{padding:2px 0;color:var(--mut)}.chk b{color:var(--ok)}.chk em{color:var(--bad);font-style:normal}
+.reg{font-size:12px;color:var(--warn);margin-top:6px}.err{color:var(--bad)}small{color:var(--mut)}
+#banner{display:none;white-space:pre-line;background:#12291f;border:1px solid var(--ok);border-radius:10px;padding:10px;font-size:13px;margin-bottom:10px}
+</style></head><body>
+<h1>Level Scanner</h1>
+<div class="sub" id="sub">Pump-top shorts. Structure on 15m, entry on 5m after a rejection. Educational only.</div>
+<div id="banner"></div>
+<div style="margin-bottom:8px"><label>Coins to scan (optional, e.g. PEPE, WIF, TRUST)</label><input id="coins" placeholder="Leave empty to scan big movers" autocapitalize="characters"></div>
+<div class="set">
+<div><label>Min pump %</label><input id="pump" type="number" value="40"></div>
+<div><label>Min support (of 5)</label><input id="support" type="number" value="3"></div>
+<div style="align-self:end"><button id="go" style="width:100%">Scan</button></div>
+<div><label>Equity (USDT)</label><input id="equity" type="number" placeholder="0"></div>
+<div><label>Risk % / trade</label><input id="risk" type="number" value="1" step="0.1"></div>
+</div>
+<details><summary>Alerts (work only while this page is open)</summary>
+<div class="row"><label><input type="checkbox" id="notify"> Sound + vibrate</label><label><input type="checkbox" id="keepOn"> Keep screen on</label></div>
+<div class="set" style="grid-template-columns:1fr 1fr"><div><label>Telegram bot token (optional)</label><input id="tgToken" type="password"></div>
+<div><label>Telegram chat id</label><input id="tgChat"></div></div>
+<small>Token is stored only in this browser.</small></details>
+<div id="out"></div>
+<script>
+// Level Trading confluence engine: finds pump-top short levels and scores them 0-7.
+const BASE = "https://fapi.binance.com";
+const get = async (p) => {
+  const r = await fetch(BASE + p);
+  if (!r.ok) throw new Error(`${p} -> ${r.status}`);
+  return r.json();
+};
+
+const DEFAULTS = {
+  tf: "15m", lookback: 200, pump: 40, near: 1.5, minScore: 4, limit: 30,
+  minVol: 5e6, oiUp: 10, fund: 0.0003, atrMult: 1.25, equity: 0, risk: 1, symbols: [],
+  support: 3, stopBuf: 0.25, maxStop: 20, wait: 24,
+};
+
+function parseCfg(q = {}) {
+  const c = { ...DEFAULTS };
+  for (const k of Object.keys(DEFAULTS)) {
+    if (q[k] === undefined || q[k] === "") continue;
+    if (k === "symbols") {
+      c.symbols = String(q[k]).toUpperCase().split(/[\s,]+/).filter(Boolean)
+        .map((s) => (s.endsWith("USDT") ? s : s + "USDT")).slice(0, 30);
+      continue;
+    }
+    c[k] = k === "tf" ? (["5m", "15m"].includes(q[k]) ? q[k] : "5m") : Number.isFinite(+q[k]) ? +q[k] : DEFAULTS[k];
+  }
+  c.limit = Math.min(30, Math.max(1, c.limit));
+  return c;
+}
+
+const sma = (a) => a.reduce((s, x) => s + x, 0) / a.length;
+const sd = (a) => { const m = sma(a); return Math.sqrt(sma(a.map((x) => (x - m) ** 2))); };
+function atr(c, n = 14) {
+  const tr = [];
+  for (let i = 1; i < c.length; i++)
+    tr.push(Math.max(c[i].h - c[i].l, Math.abs(c[i].h - c[i - 1].c), Math.abs(c[i].l - c[i - 1].c)));
+  return sma(tr.slice(-n));
+}
+function fractals(c, n = 3) {
+  const hi = [], lo = [];
+  for (let i = n; i < c.length - n; i++) {
+    let h = true, l = true;
+    for (let k = 1; k <= n; k++) {
+      if (c[i].h <= c[i - k].h || c[i].h <= c[i + k].h) h = false;
+      if (c[i].l >= c[i - k].l || c[i].l >= c[i + k].l) l = false;
+    }
+    if (h) hi.push(i);
+    if (l) lo.push(i);
+  }
+  return { hi, lo };
+}
+
+function analyze(symbol, kl, oi, fundingRate, cfg) {
+  const c = kl.slice(0, -1); // closed candles only
+  const price = kl[kl.length - 1].c;
+  if (c.length < 60) return null;
+  const s = Math.max(0, c.length - cfg.lookback);
+
+  // 1. Pump leg: highest high in window, lowest low in the 12h before it
+  let ih = s;
+  for (let i = s; i < c.length; i++) if (c[i].h >= c[ih].h) ih = i;
+  let il = Math.max(s, ih - 144);
+  let lo0 = il;
+  for (let i = il; i <= ih; i++) if (c[i].l < c[lo0].l) lo0 = i;
+  il = lo0;
+  const H = c[ih].h, L = c[il].l, pump = ((H - L) / L) * 100;
+  if (pump < cfg.pump || il >= ih || ih < c.length - 48) return null;
+
+  const A = atr(c);
+  const fr = fractals(c, 3);
+  const checks = [];
+  const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail });
+
+  // Check 1: swing/pivot anchor
+  const touches = fr.hi.filter((i) => Math.abs(c[i].h - H) / H <= 0.004).length;
+  add("Swing high", fr.hi.includes(ih) || touches >= 2, `${touches} pivot touch(es) within 0.4%`);
+
+  // Check 2: Fibonacci extension confluence (wave-1 projected from pullback)
+  let fibDetail = "no wave-1 structure";
+  let fibPass = false;
+  const P1 = fr.hi.find((i) => i > il && i < ih && (c[i].h - L) / L >= 0.02);
+  if (P1 !== undefined) {
+    let B = Infinity;
+    for (let i = P1; i <= ih; i++) B = Math.min(B, c[i].l);
+    const leg = c[P1].h - L;
+    const hit = [1.272, 1.618, 2, 2.618].map((r) => ({ r, p: B + r * leg })).find((e) => Math.abs(e.p - H) / H <= 0.005);
+    fibPass = !!hit;
+    fibDetail = hit ? `level within 0.5% of ${hit.r} extension` : "no extension within 0.5%";
+  }
+  add("Fib extension", fibPass, fibDetail);
+
+  // Check 3: statistical stretch (Bollinger z at the peak, anchored VWAP bands)
+  const bs = c.slice(Math.max(0, ih - 19), ih + 1).map((x) => x.c);
+  const z = (H - sma(bs)) / (sd(bs) || 1e-9);
+  let sv = 0, spv = 0;
+  for (let i = il; i < c.length; i++) { const tp = (c[i].h + c[i].l + c[i].c) / 3; sv += c[i].v; spv += tp * c[i].v; }
+  const vwap = spv / sv;
+  let sq = 0;
+  for (let i = il; i < c.length; i++) { const tp = (c[i].h + c[i].l + c[i].c) / 3; sq += c[i].v * (tp - vwap) ** 2; }
+  const vz = (H - vwap) / (Math.sqrt(sq / sv) || 1e-9);
+  add("Stretched", z >= 2.5 || vz >= 2, `BB z ${z.toFixed(1)}, aVWAP z ${vz.toFixed(1)}`);
+
+  // Check 4: volume profile (HVN at level) + POC / HVN targets
+  const bin = H * 0.002, n = Math.ceil((H * 1.01 - L) / bin) + 1, vol = new Array(n).fill(0);
+  for (let i = il; i < c.length; i++) {
+    const tp = (c[i].h + c[i].l + c[i].c) / 3;
+    vol[Math.min(n - 1, Math.max(0, Math.floor((tp - L) / bin)))] += c[i].v;
+  }
+  const p75 = [...vol].sort((a, b) => a - b)[Math.floor(n * 0.75)];
+  const px = (b) => L + (b + 0.5) * bin;
+  const poc = px(vol.indexOf(Math.max(...vol)));
+  const hvn = [];
+  for (let b = 0; b < n; b++)
+    if (vol[b] >= p75 && vol[b] >= (vol[b - 1] || 0) && vol[b] >= (vol[b + 1] || 0)) hvn.push(px(b));
+  const hb = Math.floor((H - L) / bin);
+  add("HVN at level", vol.slice(Math.max(0, hb - 2), hb + 3).some((v) => v >= p75), `POC ${poc.toPrecision(5)}`);
+
+  // Check 5: bearish order block or FVG containing the level
+  const inZ = (z0) => H >= z0.lo * 0.997 && H <= z0.hi * 1.003;
+  let zone = null;
+  for (let d = ih + 1; d < c.length && !zone; d++) {
+    if (c[d].o - c[d].c > 1.5 * A)
+      for (let i = d - 1; i >= Math.max(0, ih - 5); i--)
+        if (c[i].c > c[i].o) { zone = { lo: c[i].l, hi: c[i].h, kind: "Order block" }; break; }
+  }
+  if (!zone)
+    for (let i = Math.max(0, ih - 1); i < c.length - 2; i++)
+      if (c[i + 2].h < c[i].l && inZ({ lo: c[i + 2].h, hi: c[i].l })) { zone = { lo: c[i + 2].h, hi: c[i].l, kind: "Bearish FVG" }; break; }
+  add("OB / FVG", zone && inZ(zone), zone ? `${zone.kind} ${zone.lo.toPrecision(5)}-${zone.hi.toPrecision(5)}` : "none near level");
+
+  // Check 6: open interest + funding
+  let oiChg = null, oiFlush = null;
+  if (oi && oi.length > 10) {
+    const base = oi.find((x) => x.t >= c[il].t) || oi[0];
+    const nowV = oi[oi.length - 1].v;
+    const peak = Math.max(...oi.filter((x) => x.t >= c[il].t).map((x) => x.v), nowV);
+    oiChg = (nowV / base.v - 1) * 100;
+    oiFlush = (nowV / peak - 1) * 100;
+  }
+  const f = fundingRate ?? 0;
+  let regime = "OI unavailable";
+  if (oiChg !== null) {
+    if (f <= -0.0005) regime = "Negative funding: shorts are crowded, squeeze risk, avoid";
+    else if (oiChg >= cfg.oiUp && f >= cfg.fund) regime = "Crowded longs: strongest short case";
+    else if (oiChg >= cfg.oiUp) regime = "New money, funding neutral: level may break";
+    else if (oiChg < 3) regime = "OI flat: short covering, smaller drop likely";
+    else regime = "Moderate OI build";
+    if (oiFlush <= -5) regime += " (OI flushing: consider taking profit)";
+  }
+  add("OI + funding", oiChg !== null && oiChg >= cfg.oiUp && f >= cfg.fund,
+    `OI ${oiChg === null ? "n/a" : oiChg.toFixed(1) + "%"} since low, funding ${(f * 100).toFixed(3)}%`);
+
+  // Check 7: rejection candle at the level
+  const rej = c.slice(-3).some((k) => {
+    const rng = k.h - k.l || 1e-9;
+    return k.h >= H * 0.997 && k.c < H * 0.995 && (k.h - Math.max(k.o, k.c)) / rng >= 0.4;
+  });
+  add("Rejection", rej, rej ? "upper-wick rejection" : "none yet");
+
+  // Risk plan: structural stop, structural targets
+  const entry = H, stop = H + cfg.atrMult * A, risk = stop - entry;
+  const tps = [
+    ["Fib 0.382", H - (H - L) * 0.382], ["Fib 0.5", H - (H - L) * 0.5], ["Fib 0.618", H - (H - L) * 0.618],
+    ["POC", poc], ["aVWAP", vwap], ...hvn.map((p) => ["HVN", p]),
+  ].filter(([, p]) => p < entry * 0.99 && p > L * 0.98).sort((a, b) => b[1] - a[1]);
+  const pick = tps.find(([, p]) => (entry - p) / risk >= 1.5) || tps[tps.length - 1] || null;
+  const stopPct = (risk / entry) * 100;
+  let sizing = null;
+  if (cfg.equity > 0) {
+    const qty = (cfg.equity * (cfg.risk / 100)) / risk;
+    sizing = { qty, notional: qty * entry, margin1x: qty * entry, maxSafeLev: Math.max(1, Math.floor(50 / stopPct)) };
+  }
+
+  const score = checks.filter((x) => x.pass).length;
+  const broken = price > H * 1.002;
+  const near = ((H - price) / H) * 100 <= cfg.near && !broken;
+  return {
+    symbol, price, level: H, low: L, pumpPct: +pump.toFixed(1), score, checks, regime,
+    atr: A, ihIdx: ih, tpList: tps.map(([label, p]) => ({ label, price: p })), oiChg, oiFlush, fund: f,
+    status: broken ? "BROKEN" : score >= cfg.minScore && near ? "ARMED" : "WATCH",
+    distPct: +(((H - price) / H) * 100).toFixed(2),
+    entry, stop, stopPct: +stopPct.toFixed(2),
+    tp: pick ? { label: pick[0], price: pick[1], rr: +((entry - pick[1]) / risk).toFixed(2) } : null,
+    sizing,
+  };
+}
+
+const kl = (r) => r.map((k) => ({ t: k[0], o: +k[1], h: +k[2], l: +k[3], c: +k[4], v: +k[5] }));
+
+const SUPPORT_NAMES = ["Fib extension", "Stretched", "HVN at level", "OB / FVG", "OI + funding"];
+const supportOf = (base) => base.checks.filter((x) => SUPPORT_NAMES.includes(x.name) && x.pass).length;
+
+// Latest 15m candle (within maxAge closed candles) that poked the high and closed back below it with a long upper wick.
+function findRejection(c, ih, H, maxAge) {
+  for (let j = c.length - 1; j >= Math.max(ih, c.length - maxAge); j--) {
+    const k = c[j], rng = k.h - k.l || 1e-9;
+    if (k.h >= H * 0.995 && k.c <= H * 0.995 && (k.h - Math.max(k.o, k.c)) / rng >= 0.4) return j;
+  }
+  return -1;
+}
+
+// Entry = sell-stop under the rejection low; stop = above its high + ATR buffer; target must be >= 1.5R.
+function planFrom(base, R, cfg, rate) {
+  const entry = R.l, stop = R.h + cfg.stopBuf * base.atr, risk = stop - entry, stopPct = (risk / entry) * 100;
+  const tp = base.tpList
+    .filter((t) => t.price < entry * 0.99)
+    .sort((a, b) => b.price - a.price)
+    .map((t) => ({ ...t, rr: +((entry - t.price) / risk).toFixed(2) }))
+    .find((t) => t.rr >= 1.5);
+  const flags = [];
+  if (rate <= -0.0005) flags.push("negative funding (shorts crowded, squeeze risk)");
+  if (base.oiFlush !== null && base.oiFlush <= -5) flags.push("OI already flushing");
+  if (stopPct > cfg.maxStop) flags.push(`stop ${stopPct.toFixed(1)}% too wide`);
+  if (!tp) flags.push("no target worth 1.5R");
+  return { entry, stop, risk, stopPct, tp, flags };
+}
+
+function mtfSetup(symbol, k15, k5, oi, rate, cfg, maxAge = 4) {
+  const base = analyze(symbol, k15, oi, rate, cfg);
+  if (!base) return null;
+  const c = k15.slice(0, -1), support = supportOf(base), price = k5[k5.length - 1].c;
+  const out = { symbol, price, level: base.level, low: base.low, pumpPct: base.pumpPct, support, checks: base.checks, regime: base.regime, status: "WATCH", flags: [] };
+  const ri = findRejection(c, base.ihIdx, base.level, maxAge);
+  if (ri < 0) return out;
+  const R = c[ri], plan = planFrom(base, R, cfg, rate);
+  Object.assign(out, { rej: { t: R.t, h: R.h, l: R.l }, entry: plan.entry, stop: plan.stop, stopPct: +plan.stopPct.toFixed(2), tp: plan.tp || null, flags: plan.flags.slice() });
+  if (support < cfg.support) out.flags.push(`only ${support}/5 supporting checks`);
+  const after = k5.filter((x) => x.t >= R.t + 900000);
+  let trig = -1, status = null;
+  for (let j = 0; j < after.length; j++) {
+    const x = after[j];
+    if (trig < 0) { if (x.l <= plan.entry) trig = j; else if (x.h > R.h) { status = "INVALID"; break; } }
+    if (trig >= 0) {
+      if (x.h >= plan.stop) { status = "STOPPED"; break; }
+      if (plan.tp && x.l <= plan.tp.price) { status = "DONE"; break; }
+    }
+  }
+  if (!status) status = trig < 0 ? (after.length > cfg.wait ? "EXPIRED" : "SET") : price <= plan.entry - 0.5 * plan.risk ? "LATE" : "LIVE";
+  out.status = out.flags.length && (status === "SET" || status === "LIVE") ? "SKIP" : status;
+  if (cfg.equity > 0) out.sizing = { qty: (cfg.equity * (cfg.risk / 100)) / plan.risk, maxSafeLev: Math.max(1, Math.floor(50 / plan.stopPct)) };
+  return out;
+}
+
+const ORDER = { SET: 0, LIVE: 1, WATCH: 2, SKIP: 3, LATE: 4 };
+async function scan(cfg) {
+  const manual = cfg.symbols && cfg.symbols.length > 0;
+  const [tick, prem] = await Promise.all([manual ? Promise.resolve([]) : get("/fapi/v1/ticker/24hr"), get("/fapi/v1/premiumIndex")]);
+  const fund = {};
+  prem.forEach((p) => (fund[p.symbol] = +p.lastFundingRate));
+  const rng = (t) => ((+t.highPrice - +t.lowPrice) / (+t.lowPrice || 1)) * 100;
+  const uni = manual
+    ? cfg.symbols.map((s) => ({ symbol: s }))
+    : tick.filter((t) => t.symbol.endsWith("USDT") && +t.quoteVolume >= cfg.minVol && rng(t) >= cfg.pump).sort((a, b) => rng(b) - rng(a)).slice(0, cfg.limit);
+  const out = await Promise.allSettled(
+    uni.map(async (t) => {
+      const [a, b, o] = await Promise.all([
+        get(`/fapi/v1/klines?symbol=${t.symbol}&interval=15m&limit=500`),
+        get(`/fapi/v1/klines?symbol=${t.symbol}&interval=5m&limit=300`),
+        get(`/futures/data/openInterestHist?symbol=${t.symbol}&period=15m&limit=500`).catch(() => []),
+      ]);
+      const oi = o.map((x) => ({ t: x.timestamp, v: +x.sumOpenInterest }));
+      return mtfSetup(t.symbol, kl(a), kl(b), oi, fund[t.symbol] ?? 0, cfg);
+    })
+  );
+  const res = out.filter((r) => r.status === "fulfilled" && r.value).map((r) => r.value)
+    .sort((a, b) => (ORDER[a.status] ?? 9) - (ORDER[b.status] ?? 9) || b.pumpPct - a.pumpPct);
+  res.skipped = uni.filter((_, i) => out[i].status === "fulfilled" && !out[i].value).map((t) => t.symbol);
+  res.failed = uni.filter((_, i) => out[i].status === "rejected").map((t) => t.symbol);
+  res.manual = manual;
+  return res;
+}
+</script>
+<script>
+const $ = (s) => document.querySelector(s);
+const ids = ["coins", "pump", "support", "equity", "risk", "tgToken", "tgChat"];
+const seen = new Set();
+let audio = null, wake = null;
+try {
+  const s = JSON.parse(localStorage.getItem("ls2") || "{}");
+  ids.forEach((i) => { if (s[i] !== undefined) $("#" + i).value = s[i]; });
+  $("#notify").checked = !!s.notify;
+} catch (e) {}
+const f = (n) => (n >= 1 ? n.toFixed(4) : n.toPrecision(4));
+function beep() {
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.connect(g); g.connect(audio.destination); o.frequency.value = 880; g.gain.value = 0.2;
+    o.start(); o.stop(audio.currentTime + 0.3);
+  } catch (e) {}
+}
+async function alertSet(rs) {
+  for (const r of rs.filter((x) => x.status === "SET")) {
+    const k = r.symbol + ":" + r.rej.t;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    const text = `SHORT SETUP ${r.symbol} (+${r.pumpPct}% pump, support ${r.support}/5)\n15m rejection formed.\nPlace sell-stop at ${f(r.entry)}\nStop ${f(r.stop)} (${r.stopPct}%)  Target ${f(r.tp.price)} (${r.tp.label}, ${r.tp.rr}R)\nCancel if price trades above ${f(r.rej.h)}`;
+    $("#banner").style.display = "block"; $("#banner").textContent = text;
+    if ($("#notify").checked) {
+      beep(); if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+      try { if (Notification.permission === "granted") new Notification("Level Scanner: " + r.symbol, { body: text }); } catch (e) {}
+    }
+    const t = $("#tgToken").value.trim(), ch = $("#tgChat").value.trim();
+    if (t && ch) fetch(`https://api.telegram.org/bot${t}/sendMessage`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ chat_id: ch, text }) }).catch(() => {});
+  }
+}
+async function run() {
+  const q = {};
+  ids.forEach((i) => (q[i] = $("#" + i).value));
+  q.symbols = q.coins;
+  try { localStorage.setItem("ls2", JSON.stringify({ ...q, notify: $("#notify").checked })); } catch (e) {}
+  $("#go").textContent = "...";
+  try {
+    const rs = await scan(parseCfg(q));
+    $("#sub").textContent = "Updated " + new Date().toLocaleTimeString() + " · refreshes every 60s while open · educational only";
+    let note = "";
+    if (rs.skipped && rs.skipped.length) note += `<p><small>No pump of at least ${q.pump}% in the recent window for: ${rs.skipped.join(", ")}.</small></p>`;
+    if (rs.failed && rs.failed.length) note += `<p class="err"><small>Could not load ${rs.failed.join(", ")}. Check the spelling (Binance USDT futures coin).</small></p>`;
+    $("#out").innerHTML = (rs.length ? rs.map(card).join("") : rs.manual ? "" : `<p><small>No coin has a pump of at least ${q.pump}% right now. Big pumps are rare; this is normal.</small></p>`) + note;
+    alertSet(rs);
+  } catch (e) {
+    $("#out").innerHTML = '<p class="err">Could not load data from Binance: ' + e.message + "<br><small>Check your connection, or try another network or VPN.</small></p>";
+  }
+  $("#go").textContent = "Scan";
+}
+function card(r) {
+  const NOTE = {
+    WATCH: "Waiting for a 15m candle to poke the high and close back below it (rejection). Do nothing yet.",
+    SET: r.rej ? `Rejection formed. Place a sell-stop at ${f(r.entry)}. Cancel it if price trades above ${f(r.rej.h)}.` : "",
+    LIVE: "Entry level was hit and the trade is still valid. Manage it with the stop and target.",
+    LATE: "Entry was hit earlier and price has already moved far. Do not chase.",
+    INVALID: "Price broke above the rejection high before entry. Setup cancelled.",
+    STOPPED: "Stop level was hit. Setup failed.",
+    DONE: "Target already reached.",
+    EXPIRED: "The 2-hour entry window passed without a trigger. Ignore.",
+    SKIP: "Rejection formed but a filter blocks this trade (see below).",
+  };
+  const plan = r.rej ? `<div class="g"><span>Entry (sell-stop)</span><div>${f(r.entry)}</div><span>Stop</span><div>${f(r.stop)} (${r.stopPct}%)</div><span>Target</span><div>${r.tp ? f(r.tp.price) + " " + r.tp.label + " · " + r.tp.rr + "R" : "none"}</div>${r.sizing ? `<span>Size</span><div>${r.sizing.qty.toPrecision(4)} coins · max safe lev ${r.sizing.maxSafeLev}x</div>` : ""}<span>Rejection candle</span><div>${f(r.rej.l)} to ${f(r.rej.h)}</div></div>` : "";
+  const sup = r.checks.filter((c) => SUPPORT_NAMES.includes(c.name));
+  return `<div class="card"><div class="top"><div class="sym">${r.symbol} <small>+${r.pumpPct}% pump</small></div><span class="tag ${r.status}">${r.status} · ${r.support}/5</span></div>
+  <div class="g"><span>Price</span><div>${f(r.price)}</div><span>Pump high</span><div>${f(r.level)}</div></div>
+  <div class="note">${NOTE[r.status] || ""}</div>${plan}
+  ${r.flags.map((x) => `<div class="flag">Filter: ${x}</div>`).join("")}
+  <div class="reg">${r.regime}</div>
+  <div class="chk">${sup.map((c) => `<div>${c.pass ? "<b>✓</b>" : "<em>✗</em>"} ${c.name}: ${c.detail}</div>`).join("")}<div>${r.rej ? "<b>✓</b>" : "<em>✗</em>"} Rejection candle (15m)</div></div></div>`;
+}
+$("#notify").onchange = () => { if ($("#notify").checked) { beep(); try { Notification.requestPermission(); } catch (e) {} } };
+$("#keepOn").onchange = async () => {
+  try { if ($("#keepOn").checked) wake = await navigator.wakeLock.request("screen"); else if (wake) { await wake.release(); wake = null; } }
+  catch (e) { $("#keepOn").checked = false; }
+};
+$("#go").onclick = run; run(); setInterval(run, 60000);
+</script></body></html>
