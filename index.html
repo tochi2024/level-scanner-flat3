@@ -42,10 +42,22 @@ summary{color:var(--mut)}details .set{margin:8px 0 0}.row{display:flex;gap:14px;
 <small>Token is stored only in this browser.</small></details>
 <div id="out"></div>
 <script>
+// Direct browser fetch first; if the browser blocks it (CORS), fall back to the same-site relay /api/proxy.
+const BASES = { mexc: "https://contract.mexc.com", bybit: "https://api.bybit.com", binance: "https://fapi.binance.com" };
+const MODE = {};
+async function xf(host, path) {
+  if (MODE[host] !== "relay") {
+    try { const r = await fetch(BASES[host] + path); MODE[host] = "direct"; return r; }
+    catch (err) { if (MODE[host] === "direct") throw err; }
+  }
+  const r = await fetch(`/api/proxy?h=${host}&p=${encodeURIComponent(path)}`);
+  if (r.ok) MODE[host] = "relay";
+  return r;
+}
 // Level Trading confluence engine: finds pump-top short levels and scores them 0-7.
 const BASE = "https://fapi.binance.com";
 const get = async (p) => {
-  const r = await fetch(BASE + p);
+  const r = await xf("binance", p);
   if (!r.ok) throw new Error(`${p} -> ${r.status}`);
   return r.json();
 };
@@ -294,7 +306,7 @@ const setExch = (x) => { EXCH = x === "mexc" ? "mexc" : "binance"; };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MX = "https://contract.mexc.com";
 const mx = async (p) => {
-  const r = await fetch(MX + p);
+  const r = await xf("mexc", p);
   if (!r.ok) throw new Error(`${p} -> ${r.status}`);
   const j = await r.json();
   if (j.success === false) throw new Error(`${p} -> code ${j.code}`);
@@ -331,7 +343,7 @@ async function byPage(bsym, startMs, endMs, delay, maxPages) {
   const out = []; let cursor = "";
   for (let p = 0; p < maxPages; p++) {
     const url = `${BY}/v5/market/open-interest?category=linear&symbol=${bsym}&intervalTime=30min&limit=200&startTime=${startMs}&endTime=${endMs}` + (cursor ? `&cursor=${encodeURIComponent(cursor)}` : "");
-    const r = await fetch(url);
+    const r = await xf("bybit", url.slice(BY.length));
     if (!r.ok) throw new Error("bybit " + r.status);
     const j = await r.json();
     if (j.retCode !== 0) throw new Error(j.retMsg);
@@ -457,7 +469,7 @@ async function run() {
     $("#out").innerHTML = (rs.length ? rs.map(card).join("") : rs.manual ? "" : `<p><small>No coin has a pump of at least ${q.pump}% right now. Big pumps are rare; this is normal.</small></p>`) + note;
     alertSet(rs);
   } catch (e) {
-    $("#out").innerHTML = '<p class="err">Could not load data from Binance: ' + e.message + "<br><small>Check your connection, or try another network or VPN.</small></p>";
+    $("#out").innerHTML = '<p class="err">Could not load data from ' + (EXCH === "mexc" ? "MEXC" : "Binance") + ': ' + e.message + "<br><small>Check your connection, or try another network or VPN.</small></p>";
   }
   $("#go").textContent = "Scan";
 }
