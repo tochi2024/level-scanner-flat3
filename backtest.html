@@ -244,7 +244,7 @@ function findRejection(c, ih, H, maxAge) {
 
 // Entry = sell-stop under the rejection low; stop = above its high + ATR buffer; target must be >= 1.5R.
 function planFrom(base, R, cfg, rate) {
-  const entry = R.l, stop = R.h + cfg.stopBuf * base.atr, risk = stop - entry, stopPct = (risk / entry) * 100;
+  const entry = R.l, stop = (cfg.stopMode === "high" ? base.level : R.h) + cfg.stopBuf * base.atr, risk = stop - entry, stopPct = (risk / entry) * 100;
   const tp = base.tpList
     .filter((t) => t.price < entry * 0.99)
     .sort((a, b) => b.price - a.price)
@@ -507,22 +507,31 @@ function stats(trades, cfg) {
 <script>
 const BT2 = { days: 29, pump: 25, scanPump: 15, support: 3, stopBuf: 0.25, maxStop: 20, fee: 0.05, slip: 0.1, hold: 144, wait: 24, riskPct: 1, boot: 2000, useOI: true };
 
-function sim5(c5, s0, Rh, plan, cfg, funding) {
+const VARIANTS = [
+  { id: "A", stop: "rej", entry: "touch", label: "current: stop above rejection high, sell-stop under its low" },
+  { id: "B", stop: "high", entry: "touch", label: "stop above the pump high" },
+  { id: "C", stop: "rej", entry: "close", label: "enter only after a 5m close under the rejection low" },
+  { id: "D", stop: "high", entry: "close", label: "both B and C" },
+];
+
+function sim5(c5, s0, inv, plan, cfg, funding, mode) {
   const lim = Math.min(c5.length, s0 + cfg.wait);
   let k = -1;
   for (let j = s0; j < lim; j++) {
-    if (c5[j].l <= plan.entry) { k = j; break; }
-    if (c5[j].h > Rh) return null; // invalidated before entry
+    if (mode === "close" ? c5[j].c <= plan.entry : c5[j].l <= plan.entry) { k = j; break; }
+    if (c5[j].h > inv) return null; // invalidated before entry
   }
   if (k < 0) return null;
-  const entry = plan.entry * (1 - cfg.slip / 100);
+  const px = mode === "close" ? c5[k].c : plan.entry;
+  if (px <= plan.tp.price || px >= plan.stop) return null;
+  const entry = px * (1 - cfg.slip / 100);
   const end = Math.min(c5.length - 1, k + cfg.hold - 1);
   let idx = end, exit = c5[end].c, reason = "TIME";
-  for (let j = k; j <= end; j++) {
+  for (let j = mode === "close" ? k + 1 : k; j <= end; j++) {
     if (c5[j].h >= plan.stop) { exit = plan.stop * (1 + cfg.slip / 100); reason = "SL"; idx = j; break; } // stop first if both hit
     if (c5[j].l <= plan.tp.price) { exit = plan.tp.price; reason = "TP"; idx = j; break; }
   }
-  const riskPct = ((plan.stop - plan.entry) / plan.entry) * 100;
+  const riskPct = ((plan.stop - px) / px) * 100;
   let fund = 0;
   for (const f of funding) if (f.t > c5[k].t && f.t <= c5[idx].t) fund += f.rate * 100; // shorts receive positive funding
   const net = ((entry - exit) / entry) * 100 - 2 * cfg.fee + fund;
@@ -530,16 +539,19 @@ function sim5(c5, s0, Rh, plan, cfg, funding) {
 }
 
 // Walk forward over closed 15m candles. A signal exists only when the just-closed candle is the rejection.
+// Each signal is simulated under every variant (A to D) so they are compared on the same setups.
 function replay(sym, d, cfg) {
   const { c15, c5, oi, funding } = d;
   const acfg = { ...DEFAULTS, pump: cfg.scanPump, stopBuf: cfg.stopBuf, maxStop: cfg.maxStop };
   const trades = [];
   if (!c5.length) return trades;
-  let p = 0, fp = 0, p5 = 0, busyT = 0;
+  let p = 0, fp = 0, p5 = 0;
+  const busy = {};
+  VARIANTS.forEach((v) => (busy[v.id] = 0));
   const i0 = Math.max(300, c15.findIndex((x) => x.t >= c5[0].t));
   for (let i = i0; i < c15.length - 2; i++) {
     const T = c15[i].t + 900000;
-    if (T <= busyT) continue;
+    if (VARIANTS.every((v) => T <= busy[v.id])) continue;
     while (p + 1 < oi.length && oi[p + 1].t <= c15[i].t) p++;
     while (fp + 1 < funding.length && funding[fp + 1].t <= T) fp++;
     const oiS = oi.length ? oi.slice(Math.max(0, p - 499), p + 1).filter((x) => x.t <= c15[i].t) : [];
@@ -551,14 +563,18 @@ function replay(sym, d, cfg) {
     const c = win.slice(0, -1);
     const ri = findRejection(c, base.ihIdx, base.level, 1);
     if (ri < 0) continue;
-    const R = c[ri], plan = planFrom(base, R, acfg, rate);
-    if (!plan.tp) continue;
+    const R = c[ri];
     while (p5 < c5.length && c5[p5].t < T) p5++;
-    const t = sim5(c5, p5, R.h, plan, cfg, funding);
-    if (!t) continue;
-    const flags = plan.flags.filter((x) => !x.startsWith("no target"));
-    trades.push({ sym, ...t, pump: base.pumpPct, support: supportOf(base), flags });
-    if (!flags.length) busyT = t.exitT + 300000;
+    for (const v of VARIANTS) {
+      if (T <= busy[v.id]) continue;
+      const plan = planFrom(base, R, { ...acfg, stopMode: v.stop }, rate);
+      if (!plan.tp) continue;
+      const t = sim5(c5, p5, v.stop === "high" ? base.level : R.h, plan, cfg, funding, v.entry);
+      if (!t) continue;
+      const flags = plan.flags.filter((x) => !x.startsWith("no target"));
+      trades.push({ sym, v: v.id, ...t, pump: base.pumpPct, support: supportOf(base), flags });
+      if (!flags.length) busy[v.id] = t.exitT + 300000;
+    }
   }
   return trades;
 }
@@ -568,7 +584,7 @@ function report2(all, cfg, nCoins) {
   const row = (label, s) => s.n
     ? `${label.padEnd(12)}n=${String(s.n).padStart(3)} win ${f2(s.win, 0).padStart(3)}% exp ${f2(s.exp)}R PF ${f2(s.pf)} tot ${f2(s.total, 1)}R DD ${f2(s.dd, 1)}R`
     : `${label.padEnd(12)}no trades`;
-  const sel = (p, s, ign) => all.filter((t) => t.pump >= p && t.support >= s && (ign || !t.flags.length)).sort((a, b) => a.t - b.t);
+  const sel = (p, s, ign, id = "A") => all.filter((t) => t.v === id && t.pump >= p && t.support >= s && (ign || !t.flags.length)).sort((a, b) => a.t - b.t);
   const L = [
     `Exchange: ${EXCH} | Coins tested: ${nCoins} | history: ${cfg.days} days | OI data: ${cfg.oiInfo || (cfg.useOI ? "on" : "off (over 29 days)")}`,
     "Entry: 15m rejection candle, then 5m sell-stop under its low.",
@@ -583,9 +599,19 @@ function report2(all, cfg, nCoins) {
     L.push(`Exits: ${s.tp} TP, ${s.sl} SL, ${s.n - s.tp - s.sl} time`, `Equity at ${cfg.riskPct}% risk: ${f2(s.eqRet, 1)}%, max DD ${f2(s.eqDD, 1)}%`);
     if (s.ci) L.push(`Expectancy 95% CI: ${f2(s.ci[0])}R to ${f2(s.ci[1])}R`);
   }
+  L.push("", `VARIANT TEST (pump>=${cfg.pump}%, filters on, same setups, last column = out-of-sample)`);
+  for (const S of [...new Set([0, cfg.support])]) {
+    L.push(`-- support>=${S}`);
+    for (const v of VARIANTS) {
+      const vt = sel(cfg.pump, S, false, v.id), vs = stats(vt, cfg), vo = stats(vt.slice(Math.floor(vt.length * 0.6)), cfg);
+      L.push(row(`Variant ${v.id}`, vs) + (vs.n ? ` | OOS ${f2(vo.exp)}R n=${vo.n}` : ""));
+    }
+  }
+  L.push("A = current rules | B = stop above pump high | C = enter after 5m close under rejection low | D = B + C");
   L.push("", "FILTER CHECK (same pump/support, funding/OI/stop filters ignored)", row("No filters", stats(sel(cfg.pump, cfg.support, true), cfg)),
     "", !s.n || s.n < 30 ? "Verdict: too few trades to conclude anything."
       : s.ci && s.ci[0] > 0 ? "Verdict: positive expectancy after costs on this sample. Check out-of-sample before trusting it."
+      : s.ci && s.ci[1] < 0 ? "Verdict: negative expectancy after costs (the whole range is below zero). Do not trade it as is."
       : "Verdict: no edge distinguishable from zero on this sample.",
     "Caveats: coins are today's big movers (survivorship bias); sweeps reuse one trade set; 5m candles hide intrabar order.");
   return L.join("\n");
