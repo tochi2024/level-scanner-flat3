@@ -25,6 +25,7 @@ a{color:var(--ok)}
 <div><label>Target (% of margin)</label><input id="tgtM" type="number" value="50"></div>
 <div><label>Fee % / side</label><input id="fee" type="number" value="0.05" step="0.01"></div>
 <div><label>Slippage %</label><input id="slip" type="number" value="0.1" step="0.05"></div>
+<div><label>Direction</label><select id="dir"><option value="short">Shorts (after pumps)</option><option value="long">Longs (after dumps)</option></select></div>
 <div><label>Exchange data</label><select id="exch"><option value="binance">Binance</option><option value="mexc">MEXC</option></select></div>
 </div>
 <button id="run">Run backtest</button>
@@ -122,7 +123,7 @@ function analyze(symbol, kl, oi, fundingRate, cfg) {
   add("Swing high", fr.hi.includes(ih) || touches >= 2, `${touches} pivot touch(es) within 0.4%`);
 
   // Check 2: Fibonacci extension confluence (wave-1 projected from pullback)
-  let exts = [];
+  let exts = [], fibB = null, fibLeg = null;
   let fibDetail = "no wave-1 structure";
   let fibPass = false;
   const P1 = fr.hi.find((i) => i > il && i < ih && (c[i].h - L) / L >= 0.02);
@@ -130,6 +131,7 @@ function analyze(symbol, kl, oi, fundingRate, cfg) {
     let B = Infinity;
     for (let i = P1; i <= ih; i++) B = Math.min(B, c[i].l);
     const leg = c[P1].h - L;
+    fibB = B; fibLeg = leg;
     exts = [1.272, 1.618, 2, 2.618].map((r) => ({ r, p: B + r * leg }));
     const hit = exts.find((e) => Math.abs(e.p - H) / H <= 0.005);
     fibPass = !!hit;
@@ -225,7 +227,7 @@ function analyze(symbol, kl, oi, fundingRate, cfg) {
   const near = ((H - price) / H) * 100 <= cfg.near && !broken;
   return {
     symbol, price, level: H, low: L, pumpPct: +pump.toFixed(1), score, checks, regime,
-    atr: A, ihIdx: ih, exts, vwap, vsd, tpList: tps.map(([label, p]) => ({ label, price: p })), oiChg, oiFlush, fund: f,
+    atr: A, ihIdx: ih, exts, vwap, vsd, fibB, fibLeg, tpList: tps.map(([label, p]) => ({ label, price: p })), oiChg, oiFlush, fund: f,
     status: broken ? "BROKEN" : score >= cfg.minScore && near ? "ARMED" : "WATCH",
     distPct: +(((H - price) / H) * 100).toFixed(2),
     entry, stop, stopPct: +stopPct.toFixed(2),
@@ -446,6 +448,63 @@ function levelSetup(symbol, k15, k5, oi, rate, cfg) {
   }));
   return { symbol, price, pumpPct: base.pumpPct, high: base.level, regime: base.regime, fund: rate, levels, spPct: sp, tpPct: tp };
 }
+
+// ---- Long side: dumped coins, buy levels below price where a bounce may start ----
+function analyzeDump(symbol, kl, cfg) {
+  const c = kl.slice(0, -1);
+  if (c.length < 60) return null;
+  const s = Math.max(0, c.length - cfg.lookback);
+  let il = s;
+  for (let i = s; i < c.length; i++) if (c[i].l <= c[il].l) il = i;
+  let ih = Math.max(s, il - 144), h0 = ih;
+  for (let i = ih; i <= il; i++) if (c[i].h > c[h0].h) h0 = i;
+  ih = h0;
+  const H = c[ih].h, L = c[il].l, dump = ((H - L) / H) * 100;
+  if (dump < cfg.pump || ih >= il || il < c.length - 48) return null;
+  let sv = 0, spv = 0;
+  for (let i = ih; i < c.length; i++) { const tp = (c[i].h + c[i].l + c[i].c) / 3; sv += c[i].v; spv += tp * c[i].v; }
+  const vwap = spv / sv;
+  let sq = 0;
+  for (let i = ih; i < c.length; i++) { const tp = (c[i].h + c[i].l + c[i].c) / 3; sq += c[i].v * (tp - vwap) ** 2; }
+  const fr = fractals(c, 3), P1 = fr.lo.find((i) => i > ih && i < il && (H - c[i].l) / H >= 0.02);
+  let fibB = null, fibLeg = null;
+  if (P1 !== undefined) { fibB = -Infinity; for (let i = P1; i <= il; i++) fibB = Math.max(fibB, c[i].h); fibLeg = H - c[P1].l; }
+  return { symbol, level: L, high: H, pumpPct: +dump.toFixed(1), atr: atr(c), vwap, vsd: Math.sqrt(sq / sv) || 1e-9, fibB, fibLeg };
+}
+
+function findLevelsLong(base, c, price, cfg) {
+  const cand = [], bot = price * (1 - cfg.maxAbove / 100);
+  const add = (fam, tag, p) => { if (p < price * 0.998 && p > bot) cand.push({ fam, tag, p }); };
+  if (price >= base.level * 1.005) add("Low", "Dump low", base.level);
+  if (base.fibB !== null) [1.272, 1.618, 2, 2.618].forEach((r) => add("Fib", "Fib " + r, base.fibB - r * base.fibLeg));
+  add("VWAP", "aVWAP -2σ", base.vwap - 2 * base.vsd);
+  add("VWAP", "aVWAP -3σ", base.vwap - 3 * base.vsd);
+  const bs = c.slice(-20).map((x) => x.c);
+  add("BB", "BB -3σ", sma(bs) - 3 * sd(bs));
+  const step = Math.pow(10, Math.floor(Math.log10(price))) / 2;
+  for (let k = Math.floor((price * 0.998) / step); k > 0 && k * step > bot; k--) add("Round", "Round", k * step);
+  cand.sort((a, b) => a.p - b.p);
+  const groups = [];
+  for (const x of cand) {
+    const g = groups[groups.length - 1];
+    if (g && x.p <= g.lo * 1.01) g.items.push(x); else groups.push({ lo: x.p, items: [x] });
+  }
+  return groups.map((g) => {
+    const fams = [...new Set(g.items.map((i) => i.fam))];
+    return { level: g.items.reduce((s, i) => s + i.p, 0) / g.items.length, count: fams.length, fams, tags: g.items.map((i) => i.tag) };
+  });
+}
+
+function levelSetupLong(symbol, k15, k5, oi, rate, cfg) {
+  const base = analyzeDump(symbol, k15, cfg);
+  if (!base) return null;
+  const c = k15.slice(0, -1), price = k5[k5.length - 1].c, sp = cfg.stopM / cfg.lev, tp = cfg.tgtM / cfg.lev;
+  const levels = findLevelsLong(base, c, price, cfg).sort((a, b) => b.count - a.count || b.level - a.level).slice(0, 3).map((l) => ({
+    ...l, stop: l.level * (1 - sp / 100), tgt: l.level * (1 + tp / 100), distPct: (1 - l.level / price) * 100,
+    qty: (cfg.margin * cfg.lev) / l.level, loss: (cfg.margin * cfg.stopM) / 100, gain: (cfg.margin * cfg.tgtM) / 100,
+  }));
+  return { symbol, dir: "long", price, pumpPct: base.pumpPct, high: base.level, regime: "", fund: rate, levels, spPct: sp, tpPct: tp };
+}
 </script>
 <script>
 // Pure backtest core: replays analyze() candle by candle (no look-ahead) and simulates short trades.
@@ -550,20 +609,21 @@ const LT = { days: 29, pump: 25, scanPump: 15, lev: 5, stopM: 25, tgtM: 50, maxA
 
 // Limit short at lv: filled if price trades up to it; then fixed stop/target (price %) = margin % / leverage.
 function simLevel(c5, s0, lv, cfg, funding) {
-  const sp = cfg.stopM / cfg.lev, tp = cfg.tgtM / cfg.lev, stop = lv * (1 + sp / 100), tgt = lv * (1 - tp / 100);
+  const lg = cfg.dir === "long", sp = cfg.stopM / cfg.lev, tp = cfg.tgtM / cfg.lev;
+  const stop = lg ? lv * (1 - sp / 100) : lv * (1 + sp / 100), tgt = lg ? lv * (1 + tp / 100) : lv * (1 - tp / 100);
   const lim = Math.min(c5.length, s0 + cfg.wait);
   let k = -1;
-  for (let j = s0; j < lim; j++) if (c5[j].h >= lv) { k = j; break; }
+  for (let j = s0; j < lim; j++) if (lg ? c5[j].l <= lv : c5[j].h >= lv) { k = j; break; }
   if (k < 0) return null;
-  const entry = lv * (1 - cfg.slip / 100), end = Math.min(c5.length - 1, k + cfg.hold - 1);
+  const entry = lg ? lv * (1 + cfg.slip / 100) : lv * (1 - cfg.slip / 100), end = Math.min(c5.length - 1, k + cfg.hold - 1);
   let idx = end, exit = c5[end].c, reason = "TIME";
   for (let j = k; j <= end; j++) {
-    if (c5[j].h >= stop) { exit = stop * (1 + cfg.slip / 100); reason = "SL"; idx = j; break; } // stop first if both hit
-    if (c5[j].l <= tgt) { exit = tgt; reason = "TP"; idx = j; break; }
+    if (lg ? c5[j].l <= stop : c5[j].h >= stop) { exit = lg ? stop * (1 - cfg.slip / 100) : stop * (1 + cfg.slip / 100); reason = "SL"; idx = j; break; } // stop first if both hit
+    if (lg ? c5[j].h >= tgt : c5[j].l <= tgt) { exit = tgt; reason = "TP"; idx = j; break; }
   }
   let fund = 0;
   for (const f of funding) if (f.t > c5[k].t && f.t <= c5[idx].t) fund += f.rate * 100;
-  const net = ((entry - exit) / entry) * 100 - 2 * cfg.fee + fund;
+  const net = (lg ? (exit - entry) / entry : (entry - exit) / entry) * 100 - 2 * cfg.fee + (lg ? -fund : fund);
   return { t: c5[k].t, R: net / sp, net, reason, held: idx - k };
 }
 
@@ -582,20 +642,21 @@ function replayLevels(sym, d, cfg) {
     const rate = funding.length && funding[fp].t <= T ? funding[fp].rate : 0;
     const win = c15.slice(Math.max(0, i - 499), i + 1), Lc = c15[i];
     win.push({ t: T, o: Lc.c, h: Lc.c, l: Lc.c, c: Lc.c, v: 0 });
-    const base = analyze(sym, win, oiS, rate, acfg);
+    const lg = cfg.dir === "long";
+    const base = lg ? analyzeDump(sym, win, acfg) : analyze(sym, win, oiS, rate, acfg);
     if (!base) continue;
     const c = win.slice(0, -1), price = c[c.length - 1].c;
     while (p5 < c5.length && c5[p5].t < T) p5++;
-    const flag = rate <= -0.0005;
-    for (const L of findLevels(base, c, price, acfg)) {
+    const flag = lg ? rate >= 0.0005 : rate <= -0.0005;
+    for (const L of (lg ? findLevelsLong : findLevels)(base, c, price, acfg)) {
       const key = Math.round(Math.log(L.level) / 0.01);
       if (seen[key] && T - seen[key] < 864e5) continue;
       seen[key] = T;
-      recs.push({ type: "level", t: T, count: L.count, fams: L.fams, pump: base.pumpPct, flag, tr: simLevel(c5, p5, L.level, cfg, funding) });
+      recs.push({ type: "level", t: T, count: L.count, fams: L.fams, pump: base.pumpPct, flag, oc: base.oiChg, of: base.oiFlush, fr: rate, tr: simLevel(c5, p5, L.level, cfg, funding) });
     }
     if (T - lastCtl >= 144e5) { // control: arbitrary levels at fixed distances above price
       lastCtl = T;
-      for (const off of [3, 6, 10]) recs.push({ type: "ctl", off, t: T, pump: base.pumpPct, flag, tr: simLevel(c5, p5, price * (1 + off / 100), cfg, funding) });
+      for (const off of [3, 6, 10]) recs.push({ type: "ctl", off, t: T, pump: base.pumpPct, flag, oc: base.oiChg, of: base.oiFlush, fr: rate, tr: simLevel(c5, p5, price * (1 + (lg ? -off : off) / 100), cfg, funding) });
     }
   }
   return recs;
@@ -613,17 +674,33 @@ function reportLevels(recs, cfg, nCoins, oiCov) {
   };
   const all = stats(lv.filter((r) => r.tr).map((r) => r.tr), cfg);
   const L = [
-    `Exchange: ${EXCH} | Coins: ${nCoins} | ${cfg.days} days | OI: ${EXCH === "mexc" ? "Bybit for " + oiCov + "/" + nCoins + " coins" : cfg.useOI ? "on" : "off"}`,
-    `Short limit at each level. Stop ${f2(sp)}% above, target ${f2(tp)}% below (margin ${cfg.stopM}%/${cfg.tgtM}% at ${cfg.lev}x). Fee ${cfg.fee}%/side, slip ${cfg.slip}%, funding included.`,
-    `Pump >= ${cfg.pump}%. Levels within ${cfg.maxAbove}% above price. Negative-funding cases excluded. 'hit' = price reached the level within 24h.`,
+    `Exchange: ${EXCH} | Coins: ${nCoins} | ${cfg.days} days | OI: ${cfg.dir === "long" ? "not used for longs" : EXCH === "mexc" ? "Bybit for " + oiCov + "/" + nCoins + " coins" : cfg.useOI ? "on" : "off"}`,
+    `${cfg.dir === "long" ? "Long" : "Short"} limit at each level. Stop ${f2(sp)}% ${cfg.dir === "long" ? "below, target " + f2(tp) + "% above" : "above, target " + f2(tp) + "% below"} (margin ${cfg.stopM}%/${cfg.tgtM}% at ${cfg.lev}x). Fee ${cfg.fee}%/side, slip ${cfg.slip}%, funding included.`,
+    `${cfg.dir === "long" ? "Dump" : "Pump"} >= ${cfg.pump}%. Levels within ${cfg.maxAbove}% ${cfg.dir === "long" ? "below" : "above"} price. ${cfg.dir === "long" ? "High-positive-funding" : "Negative-funding"} cases excluded. 'hit' = price reached the level within 24h.`,
     all.n ? `Break-even win rate for these exits: about ${f2((-all.avgL / (all.avgW - all.avgL)) * 100, 0)}%` : "", "",
     "BY CONFLUENCE (distinct level types agreeing within 1%)",
     grp("1 type", lv.filter((r) => r.count === 1)), grp("2 types", lv.filter((r) => r.count === 2)), grp("3 types", lv.filter((r) => r.count === 3)), grp("4+ types", lv.filter((r) => r.count >= 4)),
     "", "BY LEVEL TYPE (present in the level)",
   ];
-  for (const f of ["High", "Fib", "VWAP", "BB", "Round"]) L.push(grp(f, lv.filter((r) => r.fams.includes(f))));
+  for (const f of [cfg.dir === "long" ? "Low" : "High", "Fib", "VWAP", "BB", "Round"]) L.push(grp(f, lv.filter((r) => r.fams.includes(f))));
   L.push("", "CONTROLS (arbitrary levels above price, no analysis)");
-  for (const off of [3, 6, 10]) L.push(grp(`+${off}% above`, ok.filter((r) => r.type === "ctl" && r.off === off)));
+  for (const off of [3, 6, 10]) L.push(grp(`${cfg.dir === "long" ? "-" : "+"}${off}% ${cfg.dir === "long" ? "below" : "above"}`, ok.filter((r) => r.type === "ctl" && r.off === off)));
+  if (cfg.dir !== "long") {
+  const reg = (r) => (r.oc === null || r.oc === undefined ? "none" : r.oc >= 10 && r.fr >= 0.0003 ? "crowd" : r.oc >= 10 ? "up" : r.oc >= 3 ? "mid" : "flat");
+  const ctl = ok.filter((r) => r.type === "ctl");
+  L.push("", "BY OI + FUNDING REGIME at signal time (levels vs controls in the same regime)");
+  for (const [k, name] of [["crowd", "OI up 10%+, funding +0.03%+ (crowded longs)"], ["up", "OI up 10%+, funding lower"], ["mid", "OI up 3-10%"], ["flat", "OI flat or falling (<3%)"], ["none", "no OI data"]]) {
+    L.push(name, grp("  levels", lv.filter((r) => reg(r) === k)), grp("  controls", ctl.filter((r) => reg(r) === k)));
+  }
+  L.push("OI flushing (down 5%+ from its peak)", grp("  levels", lv.filter((r) => r.of !== null && r.of !== undefined && r.of <= -5)), grp("  controls", ctl.filter((r) => r.of !== null && r.of !== undefined && r.of <= -5)));
+  L.push("Funding +0.03% or higher", grp("  levels", lv.filter((r) => r.fr >= 0.0003)), grp("  controls", ctl.filter((r) => r.fr >= 0.0003)));
+  L.push("2+ level types AND crowded longs", grp("  levels", lv.filter((r) => r.count >= 2 && reg(r) === "crowd")));
+  const cr = stats(lv.filter((r) => reg(r) === "crowd" && r.tr).map((r) => r.tr).sort((a, b) => a.t - b.t), cfg);
+  const cc = stats(ctl.filter((r) => reg(r) === "crowd" && r.tr).map((r) => r.tr), cfg);
+  L.push("", !cr.n || cr.n < 50 ? "Regime verdict: too few crowded-long levels to conclude anything."
+    : cr.ci && cr.ci[0] > 0 && cr.exp - (cc.n ? cc.exp : 0) >= 0.1 ? "Regime verdict: crowded-long levels are positive and beat the controls in the same regime. Worth a closer look, on different coins or dates."
+    : "Regime verdict: crowded-long levels show no clear edge over the controls.");
+  }
   const best = stats(lv.filter((r) => r.count >= 2 && r.tr).map((r) => r.tr).sort((a, b) => a.t - b.t), cfg);
   L.push("", !best.n || best.n < 30 ? "Verdict: too few multi-type levels to conclude anything."
     : best.ci && best.ci[0] > 0 ? "Verdict: levels with 2+ types show positive expectancy after costs. Compare with the controls and out-of-sample before trusting it."
@@ -652,7 +729,7 @@ async function loadSym2(sym, cfg, now, delay = 150) {
   if (EXCH === "mexc") {
     const m15 = await mxPaged(sym, "15m", start - 500 * 9e5, now, delay);
     const m5 = await mxPaged(sym, "5m", start, now, delay);
-    const oi = await byOI(sym, start - 5 * 864e5, now, delay, 40);
+    const oi = cfg.noOI ? [] : await byOI(sym, start - 5 * 864e5, now, delay, 40);
     return { c15: m15, c5: m5, oi, funding: await mxFunding(sym, start - 3 * 864e5) };
   }
   const c15 = toC(await paged(`/fapi/v1/klines?symbol=${sym}&interval=15m`, start - 500 * 9e5, now, 1500, (x) => x[0], delay));
@@ -668,7 +745,7 @@ async function loadSym2(sym, cfg, now, delay = 150) {
 </script>
 <script>
 const $ = (s) => document.querySelector(s);
-const ids = ["coins", "autoN", "days", "pump", "lev", "stopM", "tgtM", "fee", "slip", "exch"];
+const ids = ["coins", "autoN", "days", "pump", "lev", "stopM", "tgtM", "fee", "slip", "dir", "exch"];
 try { const s = JSON.parse(localStorage.getItem("lt1") || "{}"); ids.forEach((i) => { if (s[i] !== undefined) $("#" + i).value = s[i]; }); } catch (e) {}
 let busy = false;
 $("#run").onclick = async () => {
@@ -678,7 +755,7 @@ $("#run").onclick = async () => {
   try { localStorage.setItem("lt1", JSON.stringify(v)); } catch (e) {}
   setExch(v.exch);
   const days = Math.min(90, Math.max(3, +v.days || 29));
-  const cfg = { ...LT, days, useOI: days <= 29 && EXCH === "binance", pump: +v.pump || 25, lev: Math.max(1, +v.lev || 5), stopM: +v.stopM || 25, tgtM: +v.tgtM || 50, fee: +v.fee, slip: +v.slip };
+  const cfg = { ...LT, days, useOI: days <= 29 && EXCH === "binance", dir: v.dir === "long" ? "long" : "short", noOI: v.dir === "long", pump: +v.pump || 25, lev: Math.max(1, +v.lev || 5), stopM: +v.stopM || 25, tgtM: +v.tgtM || 50, fee: +v.fee, slip: +v.slip };
   const st = (m) => ($("#status").textContent = m);
   try {
     let symbols = parseCfg({ symbols: v.coins }).symbols;
