@@ -33,6 +33,7 @@ summary{color:var(--mut)}details .set{margin:8px 0 0}.row{display:flex;gap:14px;
 <div><label>Margin per trade (USDT)</label><input id="margin" type="number" value="10"></div>
 <div><label>Stop (% of margin)</label><input id="stopM" type="number" value="25"></div>
 <div><label>Target (% of margin)</label><input id="tgtM" type="number" value="50"></div>
+<div><label>Direction</label><select id="dir"><option value="short">Shorts (after pumps)</option><option value="long">Longs (after dumps)</option></select></div>
 <div><label>Exchange data</label><select id="exch"><option value="binance">Binance</option><option value="mexc">MEXC</option></select></div>
 </div>
 <button id="go" style="width:100%;margin-bottom:10px">Scan</button>
@@ -128,7 +129,7 @@ function analyze(symbol, kl, oi, fundingRate, cfg) {
   add("Swing high", fr.hi.includes(ih) || touches >= 2, `${touches} pivot touch(es) within 0.4%`);
 
   // Check 2: Fibonacci extension confluence (wave-1 projected from pullback)
-  let exts = [];
+  let exts = [], fibB = null, fibLeg = null;
   let fibDetail = "no wave-1 structure";
   let fibPass = false;
   const P1 = fr.hi.find((i) => i > il && i < ih && (c[i].h - L) / L >= 0.02);
@@ -136,6 +137,7 @@ function analyze(symbol, kl, oi, fundingRate, cfg) {
     let B = Infinity;
     for (let i = P1; i <= ih; i++) B = Math.min(B, c[i].l);
     const leg = c[P1].h - L;
+    fibB = B; fibLeg = leg;
     exts = [1.272, 1.618, 2, 2.618].map((r) => ({ r, p: B + r * leg }));
     const hit = exts.find((e) => Math.abs(e.p - H) / H <= 0.005);
     fibPass = !!hit;
@@ -231,7 +233,7 @@ function analyze(symbol, kl, oi, fundingRate, cfg) {
   const near = ((H - price) / H) * 100 <= cfg.near && !broken;
   return {
     symbol, price, level: H, low: L, pumpPct: +pump.toFixed(1), score, checks, regime,
-    atr: A, ihIdx: ih, exts, vwap, vsd, tpList: tps.map(([label, p]) => ({ label, price: p })), oiChg, oiFlush, fund: f,
+    atr: A, ihIdx: ih, exts, vwap, vsd, fibB, fibLeg, tpList: tps.map(([label, p]) => ({ label, price: p })), oiChg, oiFlush, fund: f,
     status: broken ? "BROKEN" : score >= cfg.minScore && near ? "ARMED" : "WATCH",
     distPct: +(((H - price) / H) * 100).toFixed(2),
     entry, stop, stopPct: +stopPct.toFixed(2),
@@ -452,9 +454,66 @@ function levelSetup(symbol, k15, k5, oi, rate, cfg) {
   }));
   return { symbol, price, pumpPct: base.pumpPct, high: base.level, regime: base.regime, fund: rate, levels, spPct: sp, tpPct: tp };
 }
+
+// ---- Long side: dumped coins, buy levels below price where a bounce may start ----
+function analyzeDump(symbol, kl, cfg) {
+  const c = kl.slice(0, -1);
+  if (c.length < 60) return null;
+  const s = Math.max(0, c.length - cfg.lookback);
+  let il = s;
+  for (let i = s; i < c.length; i++) if (c[i].l <= c[il].l) il = i;
+  let ih = Math.max(s, il - 144), h0 = ih;
+  for (let i = ih; i <= il; i++) if (c[i].h > c[h0].h) h0 = i;
+  ih = h0;
+  const H = c[ih].h, L = c[il].l, dump = ((H - L) / H) * 100;
+  if (dump < cfg.pump || ih >= il || il < c.length - 48) return null;
+  let sv = 0, spv = 0;
+  for (let i = ih; i < c.length; i++) { const tp = (c[i].h + c[i].l + c[i].c) / 3; sv += c[i].v; spv += tp * c[i].v; }
+  const vwap = spv / sv;
+  let sq = 0;
+  for (let i = ih; i < c.length; i++) { const tp = (c[i].h + c[i].l + c[i].c) / 3; sq += c[i].v * (tp - vwap) ** 2; }
+  const fr = fractals(c, 3), P1 = fr.lo.find((i) => i > ih && i < il && (H - c[i].l) / H >= 0.02);
+  let fibB = null, fibLeg = null;
+  if (P1 !== undefined) { fibB = -Infinity; for (let i = P1; i <= il; i++) fibB = Math.max(fibB, c[i].h); fibLeg = H - c[P1].l; }
+  return { symbol, level: L, high: H, pumpPct: +dump.toFixed(1), atr: atr(c), vwap, vsd: Math.sqrt(sq / sv) || 1e-9, fibB, fibLeg };
+}
+
+function findLevelsLong(base, c, price, cfg) {
+  const cand = [], bot = price * (1 - cfg.maxAbove / 100);
+  const add = (fam, tag, p) => { if (p < price * 0.998 && p > bot) cand.push({ fam, tag, p }); };
+  if (price >= base.level * 1.005) add("Low", "Dump low", base.level);
+  if (base.fibB !== null) [1.272, 1.618, 2, 2.618].forEach((r) => add("Fib", "Fib " + r, base.fibB - r * base.fibLeg));
+  add("VWAP", "aVWAP -2σ", base.vwap - 2 * base.vsd);
+  add("VWAP", "aVWAP -3σ", base.vwap - 3 * base.vsd);
+  const bs = c.slice(-20).map((x) => x.c);
+  add("BB", "BB -3σ", sma(bs) - 3 * sd(bs));
+  const step = Math.pow(10, Math.floor(Math.log10(price))) / 2;
+  for (let k = Math.floor((price * 0.998) / step); k > 0 && k * step > bot; k--) add("Round", "Round", k * step);
+  cand.sort((a, b) => a.p - b.p);
+  const groups = [];
+  for (const x of cand) {
+    const g = groups[groups.length - 1];
+    if (g && x.p <= g.lo * 1.01) g.items.push(x); else groups.push({ lo: x.p, items: [x] });
+  }
+  return groups.map((g) => {
+    const fams = [...new Set(g.items.map((i) => i.fam))];
+    return { level: g.items.reduce((s, i) => s + i.p, 0) / g.items.length, count: fams.length, fams, tags: g.items.map((i) => i.tag) };
+  });
+}
+
+function levelSetupLong(symbol, k15, k5, oi, rate, cfg) {
+  const base = analyzeDump(symbol, k15, cfg);
+  if (!base) return null;
+  const c = k15.slice(0, -1), price = k5[k5.length - 1].c, sp = cfg.stopM / cfg.lev, tp = cfg.tgtM / cfg.lev;
+  const levels = findLevelsLong(base, c, price, cfg).sort((a, b) => b.count - a.count || b.level - a.level).slice(0, 3).map((l) => ({
+    ...l, stop: l.level * (1 - sp / 100), tgt: l.level * (1 + tp / 100), distPct: (1 - l.level / price) * 100,
+    qty: (cfg.margin * cfg.lev) / l.level, loss: (cfg.margin * cfg.stopM) / 100, gain: (cfg.margin * cfg.tgtM) / 100,
+  }));
+  return { symbol, dir: "long", price, pumpPct: base.pumpPct, high: base.level, regime: "", fund: rate, levels, spPct: sp, tpPct: tp };
+}
 </script><script>
 const $ = (s) => document.querySelector(s);
-const ids = ["coins", "pump", "lev", "margin", "stopM", "tgtM", "exch"];
+const ids = ["coins", "pump", "lev", "margin", "stopM", "tgtM", "dir", "exch"];
 try { const s = JSON.parse(localStorage.getItem("lv1") || "{}"); ids.forEach((i) => { if (s[i] !== undefined) $("#" + i).value = s[i]; }); } catch (e) {}
 const f = (n) => (n >= 1 ? n.toFixed(4) : n.toPrecision(4));
 async function run() {
@@ -462,24 +521,25 @@ async function run() {
   try { localStorage.setItem("lv1", JSON.stringify(q)); } catch (e) {}
   $("#go").textContent = "...";
   try {
-    const rs = await scan(parseCfg(q), levelSetup);
+    const rs = await scan(parseCfg(q), q.dir === "long" ? levelSetupLong : levelSetup);
     $("#sub").textContent = "Updated " + new Date().toLocaleTimeString() + " · refreshes every 60s while open · educational only";
     let note = "";
-    if (rs.skipped.length) note += `<p><small>No pump of at least ${q.pump}% recently for: ${rs.skipped.join(", ")}.</small></p>`;
+    if (rs.skipped.length) note += `<p><small>No ${q.dir === "long" ? "dump" : "pump"} of at least ${q.pump}% recently for: ${rs.skipped.join(", ")}.</small></p>`;
     if (rs.failed.length) note += `<p class="err"><small>Could not load ${rs.failed.join(", ")}.</small></p>`;
-    $("#out").innerHTML = (rs.length ? rs.map(card).join("") : rs.manual ? "" : `<p><small>No coin has pumped ${q.pump}% or more recently. Normal when markets are quiet.</small></p>`) + note;
+    $("#out").innerHTML = (rs.length ? rs.map(card).join("") : rs.manual ? "" : `<p><small>No coin has ${q.dir === "long" ? "dumped" : "pumped"} ${q.pump}% or more recently. Normal when markets are quiet.</small></p>`) + note;
   } catch (e) {
     $("#out").innerHTML = '<p class="err">Could not load data from ' + (EXCH === "mexc" ? "MEXC" : "Binance") + ": " + e.message + "</p>";
   }
   $("#go").textContent = "Scan";
 }
 function card(r) {
-  const warn = r.fund <= -0.0005 ? `<div class="flag">Funding ${(r.fund * 100).toFixed(3)}%: shorts are crowded, squeeze risk. Avoid.</div>` : "";
-  const lv = r.levels.map((l, i) => `<div class="lvl"><b>${i + 1}. Short at ${f(l.level)}</b> <small>(+${l.distPct.toFixed(1)}% above price)</small>
+  const lg = r.dir === "long";
+  const warn = (lg ? r.fund >= 0.0005 : r.fund <= -0.0005) ? `<div class="flag">Funding ${(r.fund * 100).toFixed(3)}%: ${lg ? "longs are crowded, more downside risk" : "shorts are crowded, squeeze risk"}. Avoid.</div>` : "";
+  const lv = r.levels.map((l, i) => `<div class="lvl"><b>${i + 1}. ${lg ? "Long" : "Short"} at ${f(l.level)}</b> <small>(${lg ? "-" : "+"}${l.distPct.toFixed(1)}% ${lg ? "below" : "above"} price)</small>
     <div class="conf">${l.count} type${l.count > 1 ? "s" : ""}: ${l.fams.join(", ")}</div><div class="tags">${l.tags.join(" · ")}</div>
-    <div class="g"><span>Stop</span><div>${f(l.stop)} (+${r.spPct.toFixed(1)}%, about -$${l.loss.toFixed(2)})</div><span>Target</span><div>${f(l.tgt)} (-${r.tpPct.toFixed(1)}%, about +$${l.gain.toFixed(2)})</div><span>Size</span><div>${l.qty.toPrecision(4)} coins</div></div></div>`).join("");
-  return `<div class="card"><div class="top"><div class="sym">${r.symbol} <small>+${r.pumpPct}% pump</small></div><small>${f(r.price)}</small></div>
-  <div class="g"><span>Pump high</span><div>${f(r.high)}</div><span>Funding</span><div>${(r.fund * 100).toFixed(3)}%</div></div>${warn}
+    <div class="g"><span>Stop</span><div>${f(l.stop)} (${lg ? "-" : "+"}${r.spPct.toFixed(1)}%, about -$${l.loss.toFixed(2)})</div><span>Target</span><div>${f(l.tgt)} (${lg ? "+" : "-"}${r.tpPct.toFixed(1)}%, about +$${l.gain.toFixed(2)})</div><span>Size</span><div>${l.qty.toPrecision(4)} coins</div></div></div>`).join("");
+  return `<div class="card"><div class="top"><div class="sym">${r.symbol} <small>${lg ? "-" : "+"}${r.pumpPct}% ${lg ? "dump" : "pump"}</small></div><small>${f(r.price)}</small></div>
+  <div class="g"><span>${lg ? "Dump low" : "Pump high"}</span><div>${f(r.high)}</div><span>Funding</span><div>${(r.fund * 100).toFixed(3)}%</div></div>${warn}
   <div class="reg">${r.regime}</div>${lv || "<div class='note'><small>No levels within range above price.</small></div>"}</div>`;
 }
 $("#go").onclick = run; run(); setInterval(run, 60000);
