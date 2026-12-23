@@ -236,7 +236,8 @@ function analyze(symbol, kl, oi, fundingRate, cfg) {
   const near = ((H - price) / H) * 100 <= cfg.near && !broken;
   return {
     symbol, price, level: H, low: L, pumpPct: +pump.toFixed(1), score, checks, regime,
-    atr: A, ihIdx: ih, exts, vwap, vsd, fibB, fibLeg, tpList: tps.map(([label, p]) => ({ label, price: p })), oiChg, oiFlush, fund: f,
+    atr: A, ihIdx: ih, eventTime: c[ih].t, ageHours: (Date.now() - c[ih].t) / 3600000,
+    exts, vwap, vsd, fibB, fibLeg, tpList: tps.map(([label, p]) => ({ label, price: p })), oiChg, oiFlush, fund: f,
     status: broken ? "BROKEN" : score >= cfg.minScore && near ? "ARMED" : "WATCH",
     distPct: +(((H - price) / H) * 100).toFixed(2),
     entry, stop, stopPct: +stopPct.toFixed(2),
@@ -455,7 +456,7 @@ function levelSetup(symbol, k15, k5, oi, rate, cfg) {
     ...l, stop: l.level * (1 + sp / 100), tgt: l.level * (1 - tp / 100), distPct: (l.level / price - 1) * 100,
     qty: (cfg.margin * cfg.lev) / l.level, loss: (cfg.margin * cfg.stopM) / 100, gain: (cfg.margin * cfg.tgtM) / 100,
   }));
-  return { symbol, price, pumpPct: base.pumpPct, high: base.level, regime: base.regime, fund: rate, levels, spPct: sp, tpPct: tp };
+  return { symbol, price, pumpPct: base.pumpPct, high: base.level, eventTime: base.eventTime, ageHours: base.ageHours, regime: base.regime, fund: rate, levels, spPct: sp, tpPct: tp };
 }
 
 // ---- Long side: dumped coins, buy levels below price where a bounce may start ----
@@ -478,7 +479,7 @@ function analyzeDump(symbol, kl, cfg) {
   const fr = fractals(c, 3), P1 = fr.lo.find((i) => i > ih && i < il && (H - c[i].l) / H >= 0.02);
   let fibB = null, fibLeg = null;
   if (P1 !== undefined) { fibB = -Infinity; for (let i = P1; i <= il; i++) fibB = Math.max(fibB, c[i].h); fibLeg = H - c[P1].l; }
-  return { symbol, level: L, high: H, pumpPct: +dump.toFixed(1), atr: atr(c), vwap, vsd: Math.sqrt(sq / sv) || 1e-9, fibB, fibLeg };
+  return { symbol, level: L, high: H, pumpPct: +dump.toFixed(1), eventTime: c[il].t, ageHours: (Date.now() - c[il].t) / 3600000, atr: atr(c), vwap, vsd: Math.sqrt(sq / sv) || 1e-9, fibB, fibLeg };
 }
 
 function findLevelsLong(base, c, price, cfg) {
@@ -512,7 +513,7 @@ function levelSetupLong(symbol, k15, k5, oi, rate, cfg) {
     ...l, stop: l.level * (1 - sp / 100), tgt: l.level * (1 + tp / 100), distPct: (1 - l.level / price) * 100,
     qty: (cfg.margin * cfg.lev) / l.level, loss: (cfg.margin * cfg.stopM) / 100, gain: (cfg.margin * cfg.tgtM) / 100,
   }));
-  return { symbol, dir: "long", price, pumpPct: base.pumpPct, high: base.level, regime: "", fund: rate, levels, spPct: sp, tpPct: tp };
+  return { symbol, dir: "long", price, pumpPct: base.pumpPct, high: base.level, eventTime: base.eventTime, ageHours: base.ageHours, regime: "", fund: rate, levels, spPct: sp, tpPct: tp };
 }
 </script><script>
 const $ = (s) => document.querySelector(s);
@@ -538,11 +539,14 @@ async function run() {
 function card(r) {
   const lg = r.dir === "long";
   const warn = (lg ? r.fund >= 0.0005 : r.fund <= -0.0005) ? `<div class="flag">Funding ${(r.fund * 100).toFixed(3)}%: ${lg ? "longs are crowded, more downside risk" : "shorts are crowded, squeeze risk"}. Avoid.</div>` : "";
+  const eventLabel = lg ? "Dump low occurred" : "Pump high occurred";
+  const eventDate = Number.isFinite(r.eventTime) ? new Date(r.eventTime).toLocaleString() : "time unavailable";
+  const eventAge = Number.isFinite(r.ageHours) ? `${r.ageHours.toFixed(1)} hours ago` : "age unavailable";
   const lv = r.levels.map((l, i) => `<div class="lvl"><b>${i + 1}. ${lg ? "Long" : "Short"} at ${f(l.level)}</b> <small>(${lg ? "-" : "+"}${l.distPct.toFixed(1)}% ${lg ? "below" : "above"} price)</small>
     <div class="conf">${l.count} type${l.count > 1 ? "s" : ""}: ${l.fams.join(", ")}</div><div class="tags">${l.tags.join(" · ")}</div>
     <div class="g"><span>Stop</span><div>${f(l.stop)} (${lg ? "-" : "+"}${r.spPct.toFixed(1)}%, about -$${l.loss.toFixed(2)})</div><span>Target</span><div>${f(l.tgt)} (${lg ? "+" : "-"}${r.tpPct.toFixed(1)}%, about +$${l.gain.toFixed(2)})</div><span>Size</span><div>${l.qty.toPrecision(4)} coins</div></div></div>`).join("");
   return `<div class="card"><div class="top"><div class="sym">${r.symbol} <small>${lg ? "-" : "+"}${r.pumpPct}% ${lg ? "dump" : "pump"}</small></div><small>${f(r.price)}</small></div>
-  <div class="g"><span>${lg ? "Dump low" : "Pump high"}</span><div>${f(r.high)}</div><span>Funding</span><div>${(r.fund * 100).toFixed(3)}%</div></div>${warn}
+  <div class="g"><span>${lg ? "Dump low" : "Pump high"}</span><div>${f(r.high)}</div><span>${eventLabel}</span><div>${eventAge}<br><small>${eventDate}</small></div><span>Funding</span><div>${(r.fund * 100).toFixed(3)}%</div></div>${warn}
   <div class="reg">${r.regime}</div>${lv || "<div class='note'><small>No levels within range above price.</small></div>"}</div>`;
 }
 $("#go").onclick = run; run(); setInterval(run, 60000);
