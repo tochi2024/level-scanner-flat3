@@ -29,6 +29,7 @@ summary{color:var(--mut)}details .set{margin:8px 0 0}.row{display:flex;gap:14px;
 <div style="margin-bottom:8px"><label>Coins to scan (optional, e.g. PEPE, WIF)</label><input id="coins" placeholder="Leave empty to scan big movers" autocapitalize="characters"></div>
 <div class="set">
 <div><label>Min pump %</label><input id="pump" type="number" value="25"></div>
+<div><label>Detection window (hours)</label><input id="windowHours" type="number" min="1" max="120" step="1" value="72"></div>
 <div><label>Leverage (x)</label><input id="lev" type="number" value="5"></div>
 <div><label>Margin per trade (USDT)</label><input id="margin" type="number" value="10"></div>
 <div><label>Stop (% of margin)</label><input id="stopM" type="number" value="25"></div>
@@ -60,7 +61,7 @@ const get = async (p) => {
 };
 
 const DEFAULTS = {
-  tf: "15m", lookback: 200, pump: 25, near: 1.5, minScore: 4, limit: 30,
+  tf: "15m", lookback: 288, windowHours: 72, pump: 25, near: 1.5, minScore: 4, limit: 30,
   minVol: 5e6, oiUp: 10, fund: 0.0003, atrMult: 1.25, equity: 0, risk: 1, symbols: [],
   support: 3, stopBuf: 0.25, maxStop: 20, wait: 24,
   lev: 5, stopM: 25, tgtM: 50, maxAbove: 30, margin: 10,
@@ -78,6 +79,8 @@ function parseCfg(q = {}) {
     c[k] = k === "tf" ? (["5m", "15m"].includes(q[k]) ? q[k] : "5m") : Number.isFinite(+q[k]) ? +q[k] : DEFAULTS[k];
   }
   c.limit = Math.min(30, Math.max(1, c.limit));
+  c.windowHours = Math.min(120, Math.max(1, Number(c.windowHours) || 72));
+  c.lookback = Math.ceil(c.windowHours * 4); // 15-minute candles
   return c;
 }
 
@@ -109,15 +112,15 @@ function analyze(symbol, kl, oi, fundingRate, cfg) {
   if (c.length < 60) return null;
   const s = Math.max(0, c.length - cfg.lookback);
 
-  // 1. Pump leg: highest high in window, lowest low in the 12h before it
+  // Pump leg: highest high in the configured window, lowest low before it within that window
   let ih = s;
   for (let i = s; i < c.length; i++) if (c[i].h >= c[ih].h) ih = i;
-  let il = Math.max(s, ih - 144);
+  let il = s;
   let lo0 = il;
   for (let i = il; i <= ih; i++) if (c[i].l < c[lo0].l) lo0 = i;
   il = lo0;
   const H = c[ih].h, L = c[il].l, pump = ((H - L) / L) * 100;
-  if (pump < cfg.pump || il >= ih || ih < c.length - 48) return null;
+  if (pump < cfg.pump || il >= ih) return null;
 
   const A = atr(c);
   const fr = fractals(c, 3);
@@ -462,11 +465,11 @@ function analyzeDump(symbol, kl, cfg) {
   const s = Math.max(0, c.length - cfg.lookback);
   let il = s;
   for (let i = s; i < c.length; i++) if (c[i].l <= c[il].l) il = i;
-  let ih = Math.max(s, il - 144), h0 = ih;
+  let ih = s, h0 = ih;
   for (let i = ih; i <= il; i++) if (c[i].h > c[h0].h) h0 = i;
   ih = h0;
   const H = c[ih].h, L = c[il].l, dump = ((H - L) / H) * 100;
-  if (dump < cfg.pump || ih >= il || il < c.length - 48) return null;
+  if (dump < cfg.pump || ih >= il) return null;
   let sv = 0, spv = 0;
   for (let i = ih; i < c.length; i++) { const tp = (c[i].h + c[i].l + c[i].c) / 3; sv += c[i].v; spv += tp * c[i].v; }
   const vwap = spv / sv;
@@ -513,7 +516,7 @@ function levelSetupLong(symbol, k15, k5, oi, rate, cfg) {
 }
 </script><script>
 const $ = (s) => document.querySelector(s);
-const ids = ["coins", "pump", "lev", "margin", "stopM", "tgtM", "dir", "exch"];
+const ids = ["coins", "pump", "windowHours", "lev", "margin", "stopM", "tgtM", "dir", "exch"];
 try { const s = JSON.parse(localStorage.getItem("lv1") || "{}"); ids.forEach((i) => { if (s[i] !== undefined) $("#" + i).value = s[i]; }); } catch (e) {}
 const f = (n) => (n >= 1 ? n.toFixed(4) : n.toPrecision(4));
 async function run() {
@@ -524,9 +527,9 @@ async function run() {
     const rs = await scan(parseCfg(q), q.dir === "long" ? levelSetupLong : levelSetup);
     $("#sub").textContent = "Updated " + new Date().toLocaleTimeString() + " · refreshes every 60s while open · educational only";
     let note = "";
-    if (rs.skipped.length) note += `<p><small>No ${q.dir === "long" ? "dump" : "pump"} of at least ${q.pump}% recently for: ${rs.skipped.join(", ")}.</small></p>`;
+    if (rs.skipped.length) note += `<p><small>No ${q.dir === "long" ? "dump" : "pump"} of at least ${q.pump}% within the last ${q.windowHours} hours for: ${rs.skipped.join(", ")}.</small></p>`;
     if (rs.failed.length) note += `<p class="err"><small>Could not load ${rs.failed.join(", ")}.</small></p>`;
-    $("#out").innerHTML = (rs.length ? rs.map(card).join("") : rs.manual ? "" : `<p><small>No coin has ${q.dir === "long" ? "dumped" : "pumped"} ${q.pump}% or more recently. Normal when markets are quiet.</small></p>`) + note;
+    $("#out").innerHTML = (rs.length ? rs.map(card).join("") : rs.manual ? "" : `<p><small>No coin has ${q.dir === "long" ? "dumped" : "pumped"} ${q.pump}% or more within the last ${q.windowHours} hours. Normal when markets are quiet.</small></p>`) + note;
   } catch (e) {
     $("#out").innerHTML = '<p class="err">Could not load data from ' + (EXCH === "mexc" ? "MEXC" : "Binance") + ": " + e.message + "</p>";
   }
